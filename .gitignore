@@ -29,3 +29,8 @@ sysinfo.txt
 *.aab
 *.unitypackage
 *.app
+
+.vs/
+.vsconfig
+*.slnx
+

@@ -14,9 +14,6 @@ namespace UnityAIArchitect
         OllamaLocal
     }
 
-    /// <summary>
-    /// Handles prompt serialization, LLM API requests, markdown fence stripping, and Mock Mode.
-    /// </summary>
     public static class LLMClient
     {
         private const string SystemPrompt =
@@ -27,15 +24,13 @@ namespace UnityAIArchitect
             "\"targetName\": \"string\", \"componentType\": \"string\", \"scriptName\": \"string\", \"code\": \"string\" } ] }\n" +
             "Do not include markdown, explanations, or arbitrary code outside create_script. All scripts must inherit MonoBehaviour and never use System.IO or UnityEditor.";
 
-        /// <summary>
-        /// Generates a raw JSON plan from either Mock Mode or the selected LLM provider.
-        /// </summary>
         public static async Task<string> GeneratePlanJsonAsync(
             string userPrompt,
             LLMProvider provider,
             string apiKey,
             bool mockMode,
-            string customEndpoint = "")
+            string customEndpoint = "",
+            string modelName = "")
         {
             if (mockMode)
             {
@@ -48,8 +43,9 @@ namespace UnityAIArchitect
                 throw new InvalidOperationException("API Key is missing. Enter a key or enable Mock Mode.");
             }
 
-            string rawResponse = await SendRequestAsync(userPrompt, provider, apiKey, customEndpoint);
-            return StripMarkdownFences(rawResponse);
+            string rawResponse = await SendRequestAsync(userPrompt, provider, apiKey, customEndpoint, modelName);
+            string stripped = StripMarkdownFences(rawResponse);
+            return ExtractJsonObject(stripped);
         }
 
         private static string GetMockPlanJson()
@@ -93,7 +89,8 @@ namespace UnityAIArchitect
             string userPrompt,
             LLMProvider provider,
             string apiKey,
-            string customEndpoint)
+            string customEndpoint,
+            string modelName)
         {
             string url;
             string payload;
@@ -101,7 +98,10 @@ namespace UnityAIArchitect
             switch (provider)
             {
                 case LLMProvider.Gemini:
-                    url = $"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={apiKey}";
+                    string geminiModel = string.IsNullOrWhiteSpace(modelName) ? "gemini-3.5-flash-lite" : modelName.Trim();
+                    url = string.IsNullOrWhiteSpace(customEndpoint)
+                        ? $"https://generativelanguage.googleapis.com/v1beta/models/{geminiModel}:generateContent?key={apiKey}"
+                        : customEndpoint.Trim();
                     payload = JsonUtility.ToJson(new GeminiRequest
                     {
                         systemInstruction = new GeminiContent { parts = new[] { new GeminiPart { text = SystemPrompt } } },
@@ -110,14 +110,16 @@ namespace UnityAIArchitect
                     break;
 
                 case LLMProvider.OllamaLocal:
-                    url = string.IsNullOrWhiteSpace(customEndpoint) ? "http://localhost:11434/api/generate" : customEndpoint;
-                    payload = $"{{\"model\":\"llama3\",\"prompt\":\"{EscapeJson(SystemPrompt + "\n\nUser: " + userPrompt)}\",\"stream\":false}}";
+                    string ollamaModel = string.IsNullOrWhiteSpace(modelName) ? "llama3.2" : modelName.Trim();
+                    url = string.IsNullOrWhiteSpace(customEndpoint) ? "http://localhost:11434/api/generate" : customEndpoint.Trim();
+                    payload = $"{{\"model\":\"{EscapeJson(ollamaModel)}\",\"prompt\":\"{EscapeJson(SystemPrompt + "\n\nUser: " + userPrompt)}\",\"stream\":false}}";
                     break;
 
                 case LLMProvider.OpenAICompatible:
                 default:
-                    url = string.IsNullOrWhiteSpace(customEndpoint) ? "https://api.openai.com/v1/chat/completions" : customEndpoint;
-                    payload = $"{{\"model\":\"gpt-4o-mini\",\"messages\":[{{\"role\":\"system\",\"content\":\"{EscapeJson(SystemPrompt)}\"}},{{\"role\":\"user\",\"content\":\"{EscapeJson(userPrompt)}\"}}]}}";
+                    string oaiModel = string.IsNullOrWhiteSpace(modelName) ? "gpt-4o-mini" : modelName.Trim();
+                    url = string.IsNullOrWhiteSpace(customEndpoint) ? "https://api.openai.com/v1/chat/completions" : customEndpoint.Trim();
+                    payload = $"{{\"model\":\"{EscapeJson(oaiModel)}\",\"messages\":[{{\"role\":\"system\",\"content\":\"{EscapeJson(SystemPrompt)}\"}},{{\"role\":\"user\",\"content\":\"{EscapeJson(userPrompt)}\"}}]}}";
                     break;
             }
 
@@ -140,7 +142,10 @@ namespace UnityAIArchitect
 
             if (request.result != UnityWebRequest.Result.Success)
             {
-                throw new Exception($"LLM Request Failed ({request.responseCode}): {request.error}\n{request.downloadHandler.text}");
+                string hint = request.responseCode == 404
+                    ? "\n[Hint] Check your 'Model Name' or 'Custom Endpoint' field."
+                    : "";
+                throw new Exception($"LLM Request Failed ({request.responseCode}): {request.error}\n{request.downloadHandler.text}{hint}");
             }
 
             return ExtractTextFromProviderResponse(provider, request.downloadHandler.text);
@@ -148,20 +153,49 @@ namespace UnityAIArchitect
 
         private static string ExtractTextFromProviderResponse(LLMProvider provider, string json)
         {
-            if (provider == LLMProvider.Gemini)
+            if (string.IsNullOrWhiteSpace(json))
+                throw new Exception("Empty response body from LLM provider.");
+
+            switch (provider)
             {
-                var parsed = JsonUtility.FromJson<GeminiResponse>(json);
-                if (parsed?.candidates != null && parsed.candidates.Length > 0)
-                {
-                    return parsed.candidates[0].content.parts[0].text;
-                }
+                case LLMProvider.Gemini:
+                    var gemini = JsonUtility.FromJson<GeminiResponse>(json);
+                    if (gemini != null &&
+                        gemini.candidates != null &&
+                        gemini.candidates.Length > 0 &&
+                        gemini.candidates[0].content != null &&
+                        gemini.candidates[0].content.parts != null &&
+                        gemini.candidates[0].content.parts.Length > 0)
+                    {
+                        return gemini.candidates[0].content.parts[0].text;
+                    }
+                    throw new Exception("Gemini response did not contain candidate text parts.");
+
+                case LLMProvider.OllamaLocal:
+                    var ollama = JsonUtility.FromJson<OllamaResponse>(json);
+                    if (ollama != null && !string.IsNullOrWhiteSpace(ollama.response))
+                    {
+                        return ollama.response;
+                    }
+                    throw new Exception("Ollama response did not contain a 'response' field.");
+
+                case LLMProvider.OpenAICompatible:
+                    var oai = JsonUtility.FromJson<OpenAIResponse>(json);
+                    if (oai != null &&
+                        oai.choices != null &&
+                        oai.choices.Length > 0 &&
+                        oai.choices[0].message != null &&
+                        !string.IsNullOrWhiteSpace(oai.choices[0].message.content))
+                    {
+                        return oai.choices[0].message.content;
+                    }
+                    throw new Exception("OpenAI-compatible response did not contain choices[0].message.content.");
+
+                default:
+                    return json;
             }
-            return json;
         }
 
-        /// <summary>
-        /// Strips ```json ... ``` markdown code fences if the LLM wraps its JSON output.
-        /// </summary>
         public static string StripMarkdownFences(string input)
         {
             if (string.IsNullOrWhiteSpace(input)) return string.Empty;
@@ -171,15 +205,37 @@ namespace UnityAIArchitect
             return cleaned.Trim();
         }
 
-        private static string EscapeJson(string s)
+        public static string ExtractJsonObject(string input)
         {
-            return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "");
+            if (string.IsNullOrWhiteSpace(input)) return string.Empty;
+            int start = input.IndexOf('{');
+            int end = input.LastIndexOf('}');
+            if (start >= 0 && end > start)
+            {
+                return input.Substring(start, end - start + 1);
+            }
+            return input.Trim();
         }
 
-        [Serializable] private class GeminiRequest { public GeminiContent systemInstruction; public GeminiContent[] contents; }
-        [Serializable] private class GeminiContent { public GeminiPart[] parts; }
-        [Serializable] private class GeminiPart { public string text; }
-        [Serializable] private class GeminiResponse { public GeminiCandidate[] candidates; }
-        [Serializable] private class GeminiCandidate { public GeminiContent content; }
+        private static string EscapeJson(string s)
+        {
+            return s
+                .Replace("\\", "\\\\")
+                .Replace("\"", "\\\"")
+                .Replace("\n", "\\n")
+                .Replace("\r", "");
+        }
     }
+
+    [Serializable] public class GeminiRequest { public GeminiContent systemInstruction; public GeminiContent[] contents; }
+    [Serializable] public class GeminiContent { public GeminiPart[] parts; }
+    [Serializable] public class GeminiPart { public string text; }
+    [Serializable] public class GeminiResponse { public GeminiCandidate[] candidates; }
+    [Serializable] public class GeminiCandidate { public GeminiContent content; }
+
+    [Serializable] public class OllamaResponse { public string response; }
+
+    [Serializable] public class OpenAIResponse { public OpenAIChoice[] choices; }
+    [Serializable] public class OpenAIChoice { public OpenAIMessage message; }
+    [Serializable] public class OpenAIMessage { public string content; }
 }
